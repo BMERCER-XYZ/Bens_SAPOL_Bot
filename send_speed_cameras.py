@@ -1,10 +1,12 @@
 import datetime
 import os
 import re
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
+import folium
 import pytz
 import requests
 from bs4 import BeautifulSoup
@@ -26,6 +28,64 @@ def _adelaide_today() -> str:
 def _in_south_australia(lat: float, lon: float) -> bool:
     (south, west), (north, east) = SA_BOUNDS
     return south <= lat <= north and west <= lon <= east
+
+
+def generate_map_image(cameras: List[Dict[str, Any]]) -> Optional[str]:
+    located_cameras = [
+        camera for camera in cameras
+        if camera.get("lat") is not None and camera.get("lon") is not None
+    ]
+    if not located_cameras:
+        return None
+
+    coordinates = [[camera["lat"], camera["lon"]] for camera in located_cameras]
+    center = [
+        sum(point[0] for point in coordinates) / len(coordinates),
+        sum(point[1] for point in coordinates) / len(coordinates),
+    ]
+    map_view = folium.Map(location=center, zoom_start=10)
+    for camera, coordinate in zip(located_cameras, coordinates):
+        folium.CircleMarker(
+            location=coordinate,
+            radius=7,
+            color="#d71920",
+            fill=True,
+            fill_color="#d71920",
+            fill_opacity=0.9,
+            tooltip=camera["name"],
+        ).add_to(map_view)
+    if len(coordinates) > 1:
+        map_view.fit_bounds(coordinates, padding=(30, 30))
+
+    html_path = None
+    image_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".html", delete=False, mode="w", encoding="utf-8") as html_file:
+            html_path = html_file.name
+        map_view.save(html_path)
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as image_file:
+            image_path = image_file.name
+
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1000, "height": 700})
+                page.goto(f"file://{html_path}", wait_until="load", timeout=30000)
+                page.wait_for_timeout(2000)
+                page.screenshot(path=image_path)
+            finally:
+                browser.close()
+        return image_path
+    except Exception as error:
+        print(f"⚠️ Map image generation failed: {error}")
+        if image_path and os.path.exists(image_path):
+            os.remove(image_path)
+        return None
+    finally:
+        if html_path and os.path.exists(html_path):
+            os.remove(html_path)
 
 
 def _normalise_date(value: str) -> Optional[str]:
@@ -143,7 +203,11 @@ def _geocode_names(names: List[str]) -> List[Dict[str, Any]]:
                     location = candidate
                     break
             if location:
-                camera["distance"] = geodesic(user_location, (location.latitude, location.longitude)).km
+                camera.update({
+                    "lat": location.latitude,
+                    "lon": location.longitude,
+                    "distance": geodesic(user_location, (location.latitude, location.longitude)).km,
+                })
             else:
                 photon_response = requests.get(
                     "https://photon.komoot.io/api/",
@@ -161,7 +225,11 @@ def _geocode_names(names: List[str]) -> List[Dict[str, Any]]:
                 if valid_features:
                     coordinates = valid_features[0]["geometry"]["coordinates"]
                     latitude, longitude = coordinates[1], coordinates[0]
-                    camera["distance"] = geodesic(user_location, (latitude, longitude)).km
+                    camera.update({
+                        "lat": latitude,
+                        "lon": longitude,
+                        "distance": geodesic(user_location, (latitude, longitude)).km,
+                    })
         except Exception as error:
             print(f"⚠️ Geocoding failed for {name}: {error}")
         results.append(camera)
@@ -192,7 +260,7 @@ def get_metropolitan_today(schedule: Dict[str, List[Dict[str, Any]]]):
     return cameras, datetime.date.fromisoformat(chosen_date).strftime("%d/%m/%Y")
 
 
-def send_to_discord(cameras, date_str: Optional[str] = None):
+def send_to_discord(cameras, date_str: Optional[str] = None, image_path: Optional[str] = None):
     webhook = os.getenv("DISCORD_WEBHOOK")
     if not webhook:
         print("❌ Missing DISCORD_WEBHOOK environment variable.")
@@ -207,14 +275,36 @@ def send_to_discord(cameras, date_str: Optional[str] = None):
         distance = camera.get("distance")
         message += f"• {camera['name']} — `{distance:.1f} km`\n" if distance is not None else f"• {camera['name']} — `distance unknown`\n"
     if len(message) > 2000:
-        for part in [message[index:index + 1900] for index in range(0, len(message), 1900)]:
-            requests.post(webhook, json={"content": part})
+        parts = [message[index:index + 1900] for index in range(0, len(message), 1900)]
+        for index, part in enumerate(parts):
+            if index == 0 and image_path and os.path.exists(image_path):
+                with open(image_path, "rb") as image_file:
+                    requests.post(
+                        webhook,
+                        data={"content": part},
+                        files={"file": ("map_preview.png", image_file, "image/png")},
+                    )
+            else:
+                requests.post(webhook, json={"content": part})
         return
-    response = requests.post(webhook, json={"content": message})
+    if image_path and os.path.exists(image_path):
+        with open(image_path, "rb") as image_file:
+            response = requests.post(
+                webhook,
+                data={"content": message},
+                files={"file": ("map_preview.png", image_file, "image/png")},
+            )
+    else:
+        response = requests.post(webhook, json={"content": message})
     print("✅ Message sent successfully." if response.status_code in (200, 204) else f"❌ Discord status: {response.status_code}")
 
 
 if __name__ == "__main__":
     schedule = get_camera_schedule()
     cameras, used_date = get_metropolitan_today(schedule)
-    send_to_discord(cameras, date_str=used_date)
+    map_image = generate_map_image(cameras)
+    try:
+        send_to_discord(cameras, date_str=used_date, image_path=map_image)
+    finally:
+        if map_image and os.path.exists(map_image):
+            os.remove(map_image)
