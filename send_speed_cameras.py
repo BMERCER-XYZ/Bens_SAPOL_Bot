@@ -5,6 +5,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 import folium
 import pytz
@@ -16,6 +17,7 @@ from geopy.geocoders import Nominatim
 user_location = (-34.9206, 138.5210)
 RSS_URL = "https://speedcameras.com.au/feed/"
 tz = pytz.timezone("Australia/Adelaide")
+ADELAIDE_CBD_COORDS = (-34.9285, 138.6007)
 GREETING_TEMPLATE = "Good morning! :) Here are the speed camera locations for {today}:"
 SA_BOUNDS = ((-38.2, 129.0), (-25.9, 141.5))
 CAMERA_RETENTION_DAYS = 5
@@ -31,35 +33,41 @@ def _in_south_australia(lat: float, lon: float) -> bool:
 
 
 def generate_map_image(cameras: List[Dict[str, Any]]) -> Optional[str]:
-    located_cameras = [
-        camera for camera in cameras
-        if camera.get("lat") is not None and camera.get("lon") is not None
-    ]
-    if not located_cameras:
+    if not cameras or not os.getenv("API_KEY"):
         return None
-
-    coordinates = [[camera["lat"], camera["lon"]] for camera in located_cameras]
-    center = [
-        sum(point[0] for point in coordinates) / len(coordinates),
-        sum(point[1] for point in coordinates) / len(coordinates),
-    ]
-    map_view = folium.Map(location=center, zoom_start=10)
-    for camera, coordinate in zip(located_cameras, coordinates):
-        folium.CircleMarker(
-            location=coordinate,
-            radius=7,
-            color="#d71920",
-            fill=True,
-            fill_color="#d71920",
-            fill_opacity=0.9,
-            tooltip=camera["name"],
-        ).add_to(map_view)
-    if len(coordinates) > 1:
-        map_view.fit_bounds(coordinates, padding=(30, 30))
-
     html_path = None
     image_path = None
     try:
+        api_key = quote(os.environ["API_KEY"], safe="")
+        map_view = folium.Map(zoom_control=False)
+        folium.TileLayer(
+            tiles=f"https://{{s}}.basemaps.cartocdn.com/dark_all/{{z}}/{{x}}/{{y}}{{r}}.png?key={api_key}",
+            attr="&copy; OpenStreetMap contributors &copy; CARTO",
+            subdomains="abcd",
+            max_zoom=20,
+        ).add_to(map_view)
+        for camera in cameras:
+            if camera.get("geojson"):
+                folium.GeoJson(
+                    camera["geojson"],
+                    style_function=lambda _: {"color": "#FF0000", "weight": 5},
+                    tooltip=camera["name"],
+                ).add_to(map_view)
+            elif camera.get("lat") is not None:
+                folium.Circle(
+                    [camera["lat"], camera["lon"]],
+                    radius=200,
+                    color="#FF3333",
+                    fill=True,
+                    fill_color="#FF3333",
+                    tooltip=camera["name"],
+                ).add_to(map_view)
+        lat_max = geodesic(kilometers=5).destination(ADELAIDE_CBD_COORDS, 0).latitude
+        lat_min = geodesic(kilometers=5).destination(ADELAIDE_CBD_COORDS, 180).latitude
+        lon_max = geodesic(kilometers=5).destination(ADELAIDE_CBD_COORDS, 90).longitude
+        lon_min = geodesic(kilometers=5).destination(ADELAIDE_CBD_COORDS, 270).longitude
+        map_view.fit_bounds([[lat_min, lon_min], [lat_max, lon_max]])
+
         with tempfile.NamedTemporaryFile(suffix=".html", delete=False, mode="w", encoding="utf-8") as html_file:
             html_path = html_file.name
         map_view.save(html_path)
@@ -71,7 +79,7 @@ def generate_map_image(cameras: List[Dict[str, Any]]) -> Optional[str]:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
             try:
-                page = browser.new_page(viewport={"width": 1000, "height": 700})
+                page = browser.new_page(viewport={"width": 800, "height": 600})
                 page.goto(f"file://{html_path}", wait_until="load", timeout=30000)
                 page.wait_for_timeout(2000)
                 page.screenshot(path=image_path)
@@ -193,6 +201,7 @@ def _geocode_names(names: List[str]) -> List[Dict[str, Any]]:
                     candidate = geolocator.geocode(
                         query,
                         timeout=10,
+                        geometry="geojson",
                         country_codes="au",
                         viewbox=SA_BOUNDS,
                         bounded=True,
@@ -206,6 +215,7 @@ def _geocode_names(names: List[str]) -> List[Dict[str, Any]]:
                 camera.update({
                     "lat": location.latitude,
                     "lon": location.longitude,
+                    "geojson": location.raw.get("geojson"),
                     "distance": geodesic(user_location, (location.latitude, location.longitude)).km,
                 })
             else:
@@ -228,6 +238,7 @@ def _geocode_names(names: List[str]) -> List[Dict[str, Any]]:
                     camera.update({
                         "lat": latitude,
                         "lon": longitude,
+                        "geojson": {"type": "Point", "coordinates": coordinates},
                         "distance": geodesic(user_location, (latitude, longitude)).km,
                     })
         except Exception as error:
